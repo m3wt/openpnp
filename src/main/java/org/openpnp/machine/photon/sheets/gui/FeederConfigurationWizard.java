@@ -8,7 +8,9 @@ import javax.swing.Action;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
+import javax.swing.JDialog;
 import javax.swing.JLabel;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JTextField;
 import javax.swing.border.TitledBorder;
@@ -18,6 +20,7 @@ import org.jdesktop.beansbinding.AutoBinding.UpdateStrategy;
 import org.jdesktop.beansbinding.BeanProperty;
 import org.jdesktop.beansbinding.Bindings;
 import org.openpnp.Translations;
+import org.openpnp.gui.MainFrame;
 import org.openpnp.gui.components.LocationButtonsPanel;
 import org.openpnp.gui.support.AbstractConfigurationWizard;
 import org.openpnp.gui.support.DoubleConverter;
@@ -29,7 +32,11 @@ import org.openpnp.gui.support.PartsComboBoxModel;
 import org.openpnp.machine.photon.PhotonFeeder;
 import org.openpnp.model.Configuration;
 import org.openpnp.model.Part;
+import org.openpnp.util.FeederVisionHelper.PipelineType;
 import org.openpnp.util.UiUtils;
+import org.openpnp.vision.pipeline.CvPipeline;
+import org.openpnp.vision.pipeline.ui.CvPipelineEditor;
+import org.openpnp.vision.pipeline.ui.CvPipelineEditorDialog;
 
 import com.jgoodies.forms.layout.ColumnSpec;
 import com.jgoodies.forms.layout.FormLayout;
@@ -57,6 +64,23 @@ public class FeederConfigurationWizard extends AbstractConfigurationWizard {
 	private final JLabel moveWhileFeedingLabel;
 	private final JCheckBox moveWhileFeedingCheckBox;
 	private final LocationButtonsPanel slotLocationPanel;
+
+	// Vision panel fields
+	private final JTextField xHole1Tf;
+	private final JTextField yHole1Tf;
+	private final JTextField xHole2Tf;
+	private final JTextField yHole2Tf;
+	private final LocationButtonsPanel hole1LocationPanel;
+	private final LocationButtonsPanel hole2LocationPanel;
+	private final JCheckBox normalizePickLocationCb;
+	private final JCheckBox snapToAxisCb;
+	private final JComboBox<PipelineType> pipelineTypeCb;
+	private final JComboBox<PhotonFeeder.CalibrationTrigger> calibrationTriggerCb;
+	private final JTextField feedPitchTf;
+	private final JTextField precisionWantedTf;
+	private final JTextField precisionAverageTf;
+	private final JTextField precisionConfidenceTf;
+	private final JTextField calibrationCountTf;
 
 	/**
 	 * Create the panel.
@@ -247,6 +271,167 @@ public class FeederConfigurationWizard extends AbstractConfigurationWizard {
 		moveWhileFeedingCheckBox = new JCheckBox();
 		locationPanel.add(moveWhileFeedingCheckBox, "4, 8, left, default"); //$NON-NLS-1$
 		moveWhileFeedingCheckBox.setToolTipText(Translations.getString("FeederConfigurationWizard.LocationPanel.moveWhileFeedingLabel.toolTipText"));
+
+		// Vision panel
+		JPanel visionPanel = new JPanel();
+		visionPanel.setBorder(new TitledBorder(null,
+				Translations.getString("FeederConfigurationWizard.VisionPanel.Border.title"),
+				TitledBorder.LEADING, TitledBorder.TOP, null, null));
+		contentPanel.add(visionPanel);
+		visionPanel.setLayout(new FormLayout(new ColumnSpec[] {
+				FormSpecs.RELATED_GAP_COLSPEC,
+				FormSpecs.DEFAULT_COLSPEC,
+				FormSpecs.RELATED_GAP_COLSPEC,
+				FormSpecs.DEFAULT_COLSPEC,
+				FormSpecs.RELATED_GAP_COLSPEC,
+				FormSpecs.DEFAULT_COLSPEC,
+				FormSpecs.RELATED_GAP_COLSPEC,
+				FormSpecs.DEFAULT_COLSPEC,
+				FormSpecs.RELATED_GAP_COLSPEC,
+				FormSpecs.DEFAULT_COLSPEC,
+				FormSpecs.RELATED_GAP_COLSPEC,},
+			new RowSpec[] {
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 2: hole1
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 4: hole2
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 6: normalize / snap to axis
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 8: auto-setup / preview
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 10: pipeline type / edit / reset
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 12: calibration trigger / feed pitch
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 14: precision wanted / average
+				FormSpecs.RELATED_GAP_ROWSPEC,
+				FormSpecs.DEFAULT_ROWSPEC,   // row 16: confidence / count / reset stats
+				FormSpecs.RELATED_GAP_ROWSPEC,}));
+
+		// Hole 1
+		JLabel hole1Label = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.hole1Label.text"));
+		visionPanel.add(hole1Label, "2, 2, right, center");
+
+		xHole1Tf = new JTextField();
+		xHole1Tf.setColumns(10);
+		visionPanel.add(xHole1Tf, "4, 2, left, center");
+
+		yHole1Tf = new JTextField();
+		yHole1Tf.setColumns(10);
+		visionPanel.add(yHole1Tf, "6, 2, left, center");
+
+		hole1LocationPanel = new LocationButtonsPanel(xHole1Tf, yHole1Tf, null, null);
+		visionPanel.add(hole1LocationPanel, "8, 2, left, top");
+
+		// Hole 2
+		JLabel hole2Label = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.hole2Label.text"));
+		visionPanel.add(hole2Label, "2, 4, right, center");
+
+		xHole2Tf = new JTextField();
+		xHole2Tf.setColumns(10);
+		visionPanel.add(xHole2Tf, "4, 4, left, center");
+
+		yHole2Tf = new JTextField();
+		yHole2Tf.setColumns(10);
+		visionPanel.add(yHole2Tf, "6, 4, left, center");
+
+		hole2LocationPanel = new LocationButtonsPanel(xHole2Tf, yHole2Tf, null, null);
+		visionPanel.add(hole2LocationPanel, "8, 4, left, top");
+
+		// Normalize / Snap to Axis
+		JLabel normalizeLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.normalizeLabel.text"));
+		visionPanel.add(normalizeLabel, "2, 6, right, default");
+
+		normalizePickLocationCb = new JCheckBox();
+		visionPanel.add(normalizePickLocationCb, "4, 6, left, default");
+
+		JLabel snapToAxisLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.snapToAxisLabel.text"));
+		visionPanel.add(snapToAxisLabel, "6, 6, right, default");
+
+		snapToAxisCb = new JCheckBox();
+		visionPanel.add(snapToAxisCb, "8, 6, left, default");
+
+		// Auto-Setup / Preview
+		JButton autoSetupButton = new JButton(autoSetupAction);
+		visionPanel.add(autoSetupButton, "2, 8, 3, 1");
+
+		JButton showFeaturesButton = new JButton(showFeaturesAction);
+		visionPanel.add(showFeaturesButton, "6, 8, 3, 1");
+
+		// Pipeline Type / Edit / Reset
+		JLabel pipelineTypeLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.pipelineTypeLabel.text"));
+		visionPanel.add(pipelineTypeLabel, "2, 10, right, default");
+
+		pipelineTypeCb = new JComboBox<>(PipelineType.values());
+		visionPanel.add(pipelineTypeCb, "4, 10, fill, default");
+
+		JButton editPipelineButton = new JButton(editPipelineAction);
+		visionPanel.add(editPipelineButton, "6, 10");
+
+		JButton resetPipelineButton = new JButton(resetPipelineAction);
+		visionPanel.add(resetPipelineButton, "8, 10");
+
+		// Calibration Trigger / Feed Pitch
+		JLabel calibrationTriggerLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.calibrationTriggerLabel.text"));
+		visionPanel.add(calibrationTriggerLabel, "2, 12, right, default");
+
+		calibrationTriggerCb = new JComboBox<>(PhotonFeeder.CalibrationTrigger.values());
+		visionPanel.add(calibrationTriggerCb, "4, 12, fill, default");
+
+		JLabel feedPitchLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.feedPitchLabel.text"));
+		visionPanel.add(feedPitchLabel, "6, 12, right, default");
+
+		feedPitchTf = new JTextField();
+		feedPitchTf.setColumns(10);
+		visionPanel.add(feedPitchTf, "8, 12, fill, default");
+
+		// Precision Wanted / Average
+		JLabel precisionWantedLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.precisionWantedLabel.text"));
+		visionPanel.add(precisionWantedLabel, "2, 14, right, default");
+
+		precisionWantedTf = new JTextField();
+		precisionWantedTf.setColumns(10);
+		visionPanel.add(precisionWantedTf, "4, 14, fill, default");
+
+		JLabel precisionAverageLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.precisionAverageLabel.text"));
+		visionPanel.add(precisionAverageLabel, "6, 14, right, default");
+
+		precisionAverageTf = new JTextField();
+		precisionAverageTf.setColumns(10);
+		precisionAverageTf.setEditable(false);
+		visionPanel.add(precisionAverageTf, "8, 14, fill, default");
+
+		// Confidence / Count / Reset Stats
+		JLabel precisionConfidenceLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.precisionConfidenceLabel.text"));
+		visionPanel.add(precisionConfidenceLabel, "2, 16, right, default");
+
+		precisionConfidenceTf = new JTextField();
+		precisionConfidenceTf.setColumns(10);
+		precisionConfidenceTf.setEditable(false);
+		visionPanel.add(precisionConfidenceTf, "4, 16, fill, default");
+
+		JLabel calibrationCountLabel = new JLabel(
+				Translations.getString("FeederConfigurationWizard.VisionPanel.calibrationCountLabel.text"));
+		visionPanel.add(calibrationCountLabel, "6, 16, right, default");
+
+		calibrationCountTf = new JTextField();
+		calibrationCountTf.setColumns(10);
+		calibrationCountTf.setEditable(false);
+		visionPanel.add(calibrationCountTf, "8, 16, fill, default");
+
+		JButton resetStatsButton = new JButton(resetStatsAction);
+		visionPanel.add(resetStatsButton, "10, 16");
 	}
 
 	AutoBinding<PhotonFeeder, Object, SlotProxy, Object> binding;
@@ -311,6 +496,27 @@ public class FeederConfigurationWizard extends AbstractConfigurationWizard {
 		bind(AutoBinding.UpdateStrategy.READ_WRITE, offsets, "rotation", rotOffsetTf, "text", doubleConverter); //$NON-NLS-1$ //$NON-NLS-2$
 
 		addWrappedBinding(feeder, "moveWhileFeeding", moveWhileFeedingCheckBox, "selected"); //$NON-NLS-1$ //$NON-NLS-2$
+
+		// Vision bindings
+		MutableLocationProxy hole1Proxy = new MutableLocationProxy();
+		addWrappedBinding(feeder, "hole1Location", hole1Proxy, "location"); //$NON-NLS-1$ //$NON-NLS-2$
+		bind(AutoBinding.UpdateStrategy.READ_WRITE, hole1Proxy, "lengthX", xHole1Tf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+		bind(AutoBinding.UpdateStrategy.READ_WRITE, hole1Proxy, "lengthY", yHole1Tf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+
+		MutableLocationProxy hole2Proxy = new MutableLocationProxy();
+		addWrappedBinding(feeder, "hole2Location", hole2Proxy, "location"); //$NON-NLS-1$ //$NON-NLS-2$
+		bind(AutoBinding.UpdateStrategy.READ_WRITE, hole2Proxy, "lengthX", xHole2Tf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+		bind(AutoBinding.UpdateStrategy.READ_WRITE, hole2Proxy, "lengthY", yHole2Tf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+
+		addWrappedBinding(feeder, "normalizePickLocation", normalizePickLocationCb, "selected"); //$NON-NLS-1$ //$NON-NLS-2$
+		addWrappedBinding(feeder, "snapToAxis", snapToAxisCb, "selected"); //$NON-NLS-1$ //$NON-NLS-2$
+		addWrappedBinding(feeder, "pipelineType", pipelineTypeCb, "selectedItem"); //$NON-NLS-1$ //$NON-NLS-2$
+		addWrappedBinding(feeder, "calibrationTrigger", calibrationTriggerCb, "selectedItem"); //$NON-NLS-1$ //$NON-NLS-2$
+		addWrappedBinding(feeder, "feedPitch", feedPitchTf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+		addWrappedBinding(feeder, "precisionWanted", precisionWantedTf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+		bind(UpdateStrategy.READ, feeder, "precisionAverage", precisionAverageTf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+		bind(UpdateStrategy.READ, feeder, "precisionConfidenceLimit", precisionConfidenceTf, "text", lengthConverter); //$NON-NLS-1$ //$NON-NLS-2$
+		bind(UpdateStrategy.READ, feeder, "calibrationCount", calibrationCountTf, "text", intConverter); //$NON-NLS-1$ //$NON-NLS-2$
 	}
 
 	private final Action findSlotAddressAction = new AbstractAction(Translations.getString("FeederConfigurationWizard.FindSlotAddressAction.Name")) { //$NON-NLS-1$
@@ -335,6 +541,63 @@ public class FeederConfigurationWizard extends AbstractConfigurationWizard {
 			UiUtils.submitUiMachineTask(() -> {
 				feeder.feedOneMm();
 			});
+		}
+	};
+
+	private final Action autoSetupAction = new AbstractAction(
+			Translations.getString("FeederConfigurationWizard.VisionPanel.AutoSetupAction.Name")) {
+		@Override
+		public void actionPerformed(ActionEvent e) {
+			UiUtils.submitUiMachineTask(() -> {
+				feeder.autoSetup();
+			});
+		}
+	};
+
+	private final Action showFeaturesAction = new AbstractAction(
+			Translations.getString("FeederConfigurationWizard.VisionPanel.ShowFeaturesAction.Name")) {
+		@Override
+		public void actionPerformed(ActionEvent e) {
+			UiUtils.submitUiMachineTask(() -> {
+				feeder.showFeatures();
+			});
+		}
+	};
+
+	private final Action editPipelineAction = new AbstractAction(
+			Translations.getString("FeederConfigurationWizard.VisionPanel.EditPipelineAction.Name")) {
+		@Override
+		public void actionPerformed(ActionEvent e) {
+			UiUtils.messageBoxOnException(() -> {
+				CvPipeline pipeline = feeder.getCvPipeline(
+						Configuration.get().getMachine().getDefaultHead().getDefaultCamera(),
+						false, false);
+				CvPipelineEditor editor = new CvPipelineEditor(pipeline);
+				JDialog dialog = new CvPipelineEditorDialog(MainFrame.get(),
+						feeder.getName() + " Pipeline", editor);
+				dialog.setVisible(true);
+			});
+		}
+	};
+
+	private final Action resetPipelineAction = new AbstractAction(
+			Translations.getString("FeederConfigurationWizard.VisionPanel.ResetPipelineAction.Name")) {
+		@Override
+		public void actionPerformed(ActionEvent e) {
+			int result = JOptionPane.showConfirmDialog(getTopLevelAncestor(),
+					"This will replace the current pipeline with the default. Are you sure?",
+					null, JOptionPane.YES_NO_OPTION);
+			if (result == JOptionPane.YES_OPTION) {
+				feeder.resetPipeline((PipelineType) pipelineTypeCb.getSelectedItem());
+			}
+		}
+	};
+
+	private final Action resetStatsAction = new AbstractAction(
+			Translations.getString("FeederConfigurationWizard.VisionPanel.ResetStatsAction.Name")) {
+		@Override
+		public void actionPerformed(ActionEvent e) {
+			feeder.resetCalibrationStatistics();
 		}
 	};
 }

@@ -16,10 +16,17 @@ import org.openpnp.machine.reference.ReferenceActuator;
 import org.openpnp.machine.reference.ReferenceFeeder;
 import org.openpnp.machine.reference.driver.GcodeDriver;
 import org.openpnp.model.Configuration;
+import org.openpnp.model.Length;
+import org.openpnp.model.LengthUnit;
 import org.openpnp.model.Location;
 import org.openpnp.model.Solutions;
 import org.openpnp.spi.*;
+import org.openpnp.util.FeederVisionHelper;
+import org.openpnp.util.FeederVisionHelper.FeederVisionHelperParams;
+import org.openpnp.util.FeederVisionHelper.FindFeaturesMode;
+import org.openpnp.util.FeederVisionHelper.PipelineType;
 import org.openpnp.util.MovableUtils;
+import org.openpnp.vision.pipeline.CvPipeline;
 import org.pmw.tinylog.Logger;
 import org.simpleframework.xml.Attribute;
 import org.simpleframework.xml.Element;
@@ -54,6 +61,72 @@ public class PhotonFeeder extends ReferenceFeeder {
     @Attribute(required = false)
     protected boolean moveWhileFeeding = true;
 
+    // Vision fields
+    public enum CalibrationTrigger {
+        None,
+        OnFirstUse,
+        UntilConfident,
+        OnEachTapeFeed
+    }
+
+    @Attribute(required = false)
+    protected CalibrationTrigger calibrationTrigger = CalibrationTrigger.None;
+
+    @Element(required = false)
+    private CvPipeline pipeline = FeederVisionHelper.createDefaultPipeline(PipelineType.CircularSymmetry);
+
+    @Attribute(required = false)
+    protected PipelineType pipelineType = PipelineType.CircularSymmetry;
+
+    @Element(required = false)
+    protected Location hole1Location = new Location(LengthUnit.Millimeters);
+
+    @Element(required = false)
+    protected Location hole2Location = new Location(LengthUnit.Millimeters);
+
+    @Element(required = false)
+    private Length feedPitch = new Length(4, LengthUnit.Millimeters);
+
+    @Attribute(required = false)
+    protected boolean normalizePickLocation = true;
+
+    @Attribute(required = false)
+    protected boolean snapToAxis = false;
+
+    @Element(required = false)
+    private Length precisionWanted = new Length(0.1, LengthUnit.Millimeters);
+
+    @Attribute(required = false)
+    private int calibrationCount = 0;
+
+    @Element(required = false)
+    private Length sumOfErrors = new Length(0, LengthUnit.Millimeters);
+
+    @Element(required = false)
+    private Length sumOfErrorSquares = new Length(0, LengthUnit.Millimeters);
+
+    @Attribute(required = false)
+    protected double calibrationToleranceMm = 1.95;
+
+    @Attribute(required = false)
+    protected double sprocketHoleToleranceMm = 0.6;
+
+    @Attribute(required = false)
+    protected int calibrateMaxPasses = 3;
+
+    @Attribute(required = false)
+    protected double calibrateToleranceMm = 0.3;
+
+    @Attribute(required = false)
+    protected int calibrateMinStatistic = 2;
+
+    // EIA 481 standard constants
+    static final double sprocketHoleDiameterMm = 1.5;
+    static final double sprocketHolePitchMm = 4;
+
+    // Transient vision state (not persisted, reset on unhome)
+    protected Location visionOffset;
+
     public PhotonFeeder() {
         Configuration.get().addListener(new ConfigurationListener.Adapter() {
             @Override
@@ -63,6 +136,21 @@ public class PhotonFeeder extends ReferenceFeeder {
                 // Ensure actuators are added to the machine when it has PhotonFeeders
                 getDataActuator();
                 populatePhotonBus();
+            }
+
+            @Override
+            public void configurationComplete(Configuration configuration) throws Exception {
+                Configuration.get().getMachine().addListener(new MachineListener.Adapter() {
+                    @Override
+                    public void machineHeadActivity(Machine machine, Head head) {
+                        checkHomedState(machine);
+                    }
+
+                    @Override
+                    public void machineEnabled(Machine machine) {
+                        checkHomedState(machine);
+                    }
+                });
             }
         });
     }
@@ -88,6 +176,10 @@ public class PhotonFeeder extends ReferenceFeeder {
     public Location getPickLocation() throws Exception {
         verifyFeederLocationIsFullyConfigured();
 
+        if (isVisionEnabled() && visionOffset != null) {
+            return FeederVisionHelper.getPartLocation(1, visionOffset,
+                    getVisionHelperParams(null, null), 0.0);
+        }
         return offset.offsetWithRotationFrom(getSlot().getLocation());
     }
 
@@ -130,6 +222,409 @@ public class PhotonFeeder extends ReferenceFeeder {
         this.moveWhileFeeding = moveWhileFeeding;
     }
 
+    // Vision methods
+
+    public Location getBasePickLocation() throws Exception {
+        verifyFeederLocationIsFullyConfigured();
+        return offset.offsetWithRotationFrom(getSlot().getLocation());
+    }
+
+    public void checkHomedState(Machine machine) {
+        if (!machine.isHomed()) {
+            resetCalibration();
+        }
+    }
+
+    public boolean isVisionEnabled() {
+        return calibrationTrigger != CalibrationTrigger.None;
+    }
+
+    public Camera getCamera() throws Exception {
+        return Configuration.get()
+                .getMachine()
+                .getDefaultHead()
+                .getDefaultCamera();
+    }
+
+    private FeederVisionHelperParams getVisionHelperParams(Camera camera, CvPipeline pipeline) {
+        Location partLocation;
+        try {
+            partLocation = getBasePickLocation();
+        } catch (Exception e) {
+            partLocation = new Location(LengthUnit.Millimeters);
+        }
+        return new FeederVisionHelperParams(camera, pipelineType, pipeline, 2000,
+                normalizePickLocation, snapToAxis,
+                new Length(partPitch, LengthUnit.Millimeters), feedPitch, 1,
+                partLocation, hole1Location, hole2Location,
+                calibrationToleranceMm, sprocketHoleToleranceMm);
+    }
+
+    public CvPipeline getCvPipeline(Camera camera, boolean clone, boolean autoSetup) {
+        try {
+            CvPipeline cvPipeline = getPipeline();
+            if (clone) {
+                cvPipeline = cvPipeline.clone();
+            }
+            cvPipeline.setProperty("camera", camera);
+            cvPipeline.setProperty("feeder", this);
+            cvPipeline.setProperty("sprocketHole.diameter",
+                    new Length(sprocketHoleDiameterMm, LengthUnit.Millimeters));
+            Length range;
+            if (autoSetup) {
+                Location upp = camera.getUnitsPerPixelAtZ();
+                range = camera.getWidth() > camera.getHeight()
+                        ? upp.getLengthX().multiply(camera.getHeight())
+                        : upp.getLengthY().multiply(camera.getWidth());
+            } else {
+                range = getHole1Location().getLinearLengthTo(getHole2Location())
+                        .multiply(0.5)
+                        .add(new Length(sprocketHolePitchMm, LengthUnit.Millimeters));
+            }
+            cvPipeline.setProperty("sprocketHole.maxDistance", range);
+            return cvPipeline;
+        } catch (CloneNotSupportedException e) {
+            throw new Error(e);
+        }
+    }
+
+    public void ensureCameraZ(Camera camera, boolean setZ) throws Exception {
+        Location partLocation = getBasePickLocation();
+        if (camera.isUnitsPerPixelAtZCalibrated()
+                && !partLocation.getLengthZ().isInitialized()) {
+            throw new Exception("Feeder " + getName()
+                    + ": Please set the pick location Z coordinate first, "
+                    + "it is required to determine the true scale of the camera view.");
+        }
+        if (setZ && partLocation.getLengthZ().isInitialized()) {
+            camera.moveTo(camera.getLocation().deriveLengths(
+                    null, null, partLocation.getLengthZ(), null));
+        }
+    }
+
+    public void assertCalibrated(boolean tapeFeed) throws Exception {
+        if (calibrationTrigger == CalibrationTrigger.None) {
+            return;
+        }
+        if (getHole1Location().convertToUnits(LengthUnit.Millimeters)
+                .getLinearDistanceTo(getHole2Location()) < 3) {
+            throw new Exception("Feeder " + getName()
+                    + " sprocket hole locations undefined/too close together.");
+        }
+        if ((visionOffset == null && calibrationTrigger != CalibrationTrigger.None)
+                || (tapeFeed && calibrationTrigger == CalibrationTrigger.UntilConfident
+                        && !isPrecisionSufficient())
+                || (tapeFeed && calibrationTrigger == CalibrationTrigger.OnEachTapeFeed)) {
+            obtainCalibratedVisionOffset();
+            if (visionOffset == null) {
+                throw new Exception(String.format("Vision failed on feeder %s.", getName()));
+            }
+        }
+    }
+
+    protected void obtainCalibratedVisionOffset() throws Exception {
+        Camera camera = getCamera();
+        try (CvPipeline cvPipeline = getCvPipeline(camera, true, false)) {
+            performVisionOperations(camera, cvPipeline, false, false, true);
+        }
+    }
+
+    public void performSprocketCalibration() throws Exception {
+        Camera camera = getCamera();
+        try (CvPipeline cvPipeline = getCvPipeline(camera, true, false)) {
+            performVisionOperations(camera, cvPipeline, false, false, true);
+        }
+    }
+
+    protected void performVisionOperations(Camera camera, CvPipeline cvPipeline,
+            boolean storeHoles, boolean storePickLocation, boolean storeVisionOffset)
+            throws Exception {
+        Location runningHole1Location = getHole1Location();
+        Location runningHole2Location = getHole2Location();
+        Location runningPickLocation = getBasePickLocation();
+        Location runningVisionOffset = getVisionOffset();
+        ensureCameraZ(camera, true);
+
+        if (storeHoles || storePickLocation || storeVisionOffset) {
+            for (int i = 0; i < calibrateMaxPasses; i++) {
+                Location midPoint = runningHole1Location.add(runningHole2Location)
+                        .multiply(0.5, 0.5, 0, 0)
+                        .derive(camera.getLocation(), false, false, true, false)
+                        .derive(null, null, null,
+                                runningPickLocation.getRotation());
+                Logger.debug("calibrating sprocket holes pass {} midPoint is {}", i, midPoint);
+                MovableUtils.moveToLocationAtSafeZ(camera, midPoint);
+                FeederVisionHelper feature = new FeederVisionHelper(
+                        getVisionHelperParams(camera, cvPipeline))
+                        .findFeatures(FindFeaturesMode.CalibrateHoles);
+                runningHole1Location = feature.getCalibratedHole1Location();
+                runningHole2Location = feature.getCalibratedHole2Location();
+                runningPickLocation = feature.getCalibratedPickLocation();
+
+                Location uncalibratedPick1Location = FeederVisionHelper.getPartLocation(
+                        1, runningVisionOffset, getVisionHelperParams(null, null), 0.0);
+                Location calibratedPick1Location = FeederVisionHelper.getPartLocation(
+                        1, feature.getCalibratedVisionOffset(),
+                        getVisionHelperParams(null, null), 0.0);
+                Length error = calibratedPick1Location
+                        .getLinearLengthTo(uncalibratedPick1Location);
+                Logger.trace("new vision offset {} vs. previous {} error {}",
+                        feature.getCalibratedVisionOffset(), runningVisionOffset, error);
+
+                if (storeHoles) {
+                    setHole1Location(runningHole1Location);
+                    setHole2Location(runningHole2Location);
+                }
+                if (storePickLocation) {
+                    setOffset(runningPickLocation);
+                }
+                if (storeVisionOffset) {
+                    if (visionOffset != null) {
+                        addCalibrationError(error);
+                    }
+                    setVisionOffset(feature.getCalibratedVisionOffset());
+                }
+                if (error.convertToUnits(LengthUnit.Millimeters).getValue()
+                        < calibrateToleranceMm) {
+                    break;
+                }
+                runningVisionOffset = feature.getCalibratedVisionOffset();
+            }
+        }
+    }
+
+    public void showFeatures() throws Exception {
+        Camera camera = getCamera();
+        ensureCameraZ(camera, true);
+        camera.moveTo(getBasePickLocation());
+        try (CvPipeline cvPipeline = getCvPipeline(camera, true, true)) {
+            FeederVisionHelper tape = new FeederVisionHelper(
+                    getVisionHelperParams(camera, cvPipeline));
+            tape.findFeatures(null);
+        }
+    }
+
+    public void autoSetup() throws Exception {
+        Camera camera = getCamera();
+        if (calibrationTrigger == CalibrationTrigger.None) {
+            setCalibrationTrigger(CalibrationTrigger.UntilConfident);
+        }
+        ensureCameraZ(camera, true);
+        Exception e = autoSetupPipeline(camera, pipelineType);
+        if (e != null) {
+            Logger.debug(e, "Auto-Setup: final exception");
+            throw e;
+        }
+    }
+
+    protected Exception autoSetupPipeline(Camera camera, PipelineType type) {
+        try (CvPipeline cvPipeline = getCvPipeline(camera, true, true)) {
+            FeederVisionHelper feature = new FeederVisionHelper(
+                    getVisionHelperParams(camera, cvPipeline))
+                    .findFeatures(FindFeaturesMode.FromPickLocationGetHoles);
+            // Store the detected hole locations
+            setHole1Location(feature.getCalibratedHole1Location());
+            setHole2Location(feature.getCalibratedHole2Location());
+            resetCalibrationStatistics();
+            try {
+                performVisionOperations(camera, cvPipeline, true, false, true);
+            } finally {
+                MovableUtils.moveToLocationAtSafeZ(camera, getBasePickLocation());
+                MovableUtils.fireTargetedUserAction(camera);
+            }
+            return null;
+        } catch (Exception e) {
+            return e;
+        }
+    }
+
+    @Override
+    public Location getJobPreparationLocation() {
+        if (isVisionEnabled() && visionOffset == null) {
+            try {
+                return getBasePickLocation();
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
+    // Vision getters/setters
+
+    public CalibrationTrigger getCalibrationTrigger() {
+        return calibrationTrigger;
+    }
+
+    public void setCalibrationTrigger(CalibrationTrigger calibrationTrigger) {
+        Object oldValue = this.calibrationTrigger;
+        this.calibrationTrigger = calibrationTrigger;
+        firePropertyChange("calibrationTrigger", oldValue, calibrationTrigger);
+    }
+
+    public CvPipeline getPipeline() {
+        return pipeline;
+    }
+
+    public void setPipeline(CvPipeline pipeline) {
+        this.pipeline = pipeline;
+    }
+
+    public PipelineType getPipelineType() {
+        return pipelineType;
+    }
+
+    public void setPipelineType(PipelineType pipelineType) {
+        Object oldValue = this.pipelineType;
+        this.pipelineType = pipelineType;
+        firePropertyChange("pipelineType", oldValue, pipelineType);
+    }
+
+    public void resetPipeline(PipelineType type) {
+        pipeline = FeederVisionHelper.createDefaultPipeline(type);
+        setPipelineType(type);
+    }
+
+    public Location getHole1Location() {
+        return hole1Location;
+    }
+
+    public void setHole1Location(Location hole1Location) {
+        Object oldValue = this.hole1Location;
+        this.hole1Location = hole1Location;
+        firePropertyChange("hole1Location", oldValue, hole1Location);
+        resetCalibration();
+    }
+
+    public Location getHole2Location() {
+        return hole2Location;
+    }
+
+    public void setHole2Location(Location hole2Location) {
+        Object oldValue = this.hole2Location;
+        this.hole2Location = hole2Location;
+        firePropertyChange("hole2Location", oldValue, hole2Location);
+        resetCalibration();
+    }
+
+    public Length getFeedPitch() {
+        return feedPitch;
+    }
+
+    public void setFeedPitch(Length feedPitch) {
+        Object oldValue = this.feedPitch;
+        this.feedPitch = feedPitch;
+        firePropertyChange("feedPitch", oldValue, feedPitch);
+    }
+
+    public boolean isNormalizePickLocation() {
+        return normalizePickLocation;
+    }
+
+    public void setNormalizePickLocation(boolean normalizePickLocation) {
+        Object oldValue = this.normalizePickLocation;
+        this.normalizePickLocation = normalizePickLocation;
+        firePropertyChange("normalizePickLocation", oldValue, normalizePickLocation);
+    }
+
+    public boolean isSnapToAxis() {
+        return snapToAxis;
+    }
+
+    public void setSnapToAxis(boolean snapToAxis) {
+        Object oldValue = this.snapToAxis;
+        this.snapToAxis = snapToAxis;
+        firePropertyChange("snapToAxis", oldValue, snapToAxis);
+    }
+
+    public Length getPrecisionWanted() {
+        return precisionWanted;
+    }
+
+    public void setPrecisionWanted(Length precisionWanted) {
+        Object oldValue = this.precisionWanted;
+        this.precisionWanted = precisionWanted;
+        firePropertyChange("precisionWanted", oldValue, precisionWanted);
+    }
+
+    public int getCalibrationCount() {
+        return calibrationCount;
+    }
+
+    public void setCalibrationCount(int calibrationCount) {
+        int oldValue = this.calibrationCount;
+        Length oldPrecision = getPrecisionAverage();
+        Length oldConfidence = getPrecisionConfidenceLimit();
+        this.calibrationCount = calibrationCount;
+        firePropertyChange("calibrationCount", oldValue, calibrationCount);
+        if (oldValue != calibrationCount) {
+            firePropertyChange("precisionAverage", oldPrecision, getPrecisionAverage());
+            firePropertyChange("precisionConfidenceLimit", oldConfidence,
+                    getPrecisionConfidenceLimit());
+        }
+    }
+
+    public void addCalibrationError(Length error) {
+        sumOfErrors = sumOfErrors.add(error);
+        error = error.convertToUnits(sumOfErrorSquares.getUnits());
+        sumOfErrorSquares = sumOfErrorSquares.add(error.multiply(error.getValue()));
+        setCalibrationCount(getCalibrationCount() + 1);
+    }
+
+    public Length getPrecisionAverage() {
+        return calibrationCount > 0
+                ? sumOfErrors.multiply(1.0 / calibrationCount)
+                : new Length(0, LengthUnit.Millimeters);
+    }
+
+    public void setPrecisionAverage(Length precisionAverage) {
+        // swallow - computed property
+    }
+
+    public Length getPrecisionConfidenceLimit() {
+        if (calibrationCount >= 2) {
+            Length variance = sumOfErrorSquares.multiply(1.0 / (calibrationCount - 1));
+            Length scatter = new Length(
+                    Math.sqrt(variance.getValue() / Math.sqrt(calibrationCount)),
+                    variance.getUnits());
+            return scatter.multiply(1.64);
+        }
+        return new Length(0, LengthUnit.Millimeters);
+    }
+
+    public void setPrecisionConfidenceLimit(Length precisionConfidenceLimit) {
+        // swallow - computed property
+    }
+
+    public boolean isPrecisionSufficient() {
+        if (calibrationCount < calibrateMinStatistic) {
+            return false;
+        }
+        return getPrecisionConfidenceLimit().divide(getPrecisionWanted()) <= 1.0;
+    }
+
+    public Location getVisionOffset() {
+        if (isVisionEnabled() && visionOffset != null) {
+            return visionOffset;
+        }
+        return Location.origin;
+    }
+
+    public void setVisionOffset(Location visionOffset) {
+        this.visionOffset = visionOffset;
+    }
+
+    public void resetCalibration() {
+        setVisionOffset(null);
+    }
+
+    public void resetCalibrationStatistics() {
+        sumOfErrors = new Length(0, LengthUnit.Millimeters);
+        sumOfErrorSquares = new Length(0, LengthUnit.Millimeters);
+        setCalibrationCount(0);
+        resetCalibration();
+    }
+
     @Override
     public void findIssues(Solutions solutions) {
         super.findIssues(solutions);
@@ -170,6 +665,11 @@ public class PhotonFeeder extends ReferenceFeeder {
                 verifyFeederLocationIsFullyConfigured();
 
                 super.prepareForJob(visit);
+
+                if (visit && visionOffset == null
+                        && calibrationTrigger != CalibrationTrigger.None) {
+                    performSprocketCalibration();
+                }
                 return;
             }
         }
@@ -330,7 +830,9 @@ public class PhotonFeeder extends ReferenceFeeder {
             return;
         }
 
+        assertCalibrated(false);
         feed(nozzle, partPitch);
+        assertCalibrated(true);
     }
 
     public void feedOneMm() throws Exception {
